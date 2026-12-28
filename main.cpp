@@ -19,6 +19,7 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 */
+// SPDX-FileContributor: Ion Reguera <ion@stagelab.coop>
 
 //////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////
@@ -44,6 +45,9 @@ namespace fs = std::filesystem;
 //////////////////////////////////////////////////////////
 // Initializing static class members and global vars
 DmxPlayer* myDmxPlayer;
+// The timecode receiver the player follows. Built before it, closed after it and
+// before the logger (its MIDI thread logs).
+std::unique_ptr<MtcReceiver> mtcReceiver;
 CuemsLogger* logger = NULL;
 
 //////////////////////////////////////////////////////////
@@ -249,84 +253,98 @@ int main( int argc, char *argv[] ) {
             }
         }
 
-        // Cold-boot resilience (MIDI) — sibling of the OLA gate above, runs
-        // after it (independent; order irrelevant). The engine spawns us seconds
-        // after boot, possibly before the ALSA sequencer is up or before Midi
-        // Through Port-0 is enumerated. DmxPlayer's mtcReceiver member is built
-        // AFTER the OscReceiver base; if its construction throws — either the
-        // RtMidiIn base ctor (ALSA seq not ready) or the getPortCount()==0 guard
-        // — the throw unwinds through the already-built OscReceiver base and
-        // DEADLOCKS in ~OscReceiver (lost AsynchronousBreak before join) -> main()
-        // hangs forever in `new DmxPlayer`, leaving a player with an OSC socket but
-        // no MTC and no DMX. Gate here until a usable MIDI source exists: a
-        // successful RtMidiIn probe (proves ALSA seq is up) AND a port whose name
-        // STARTS WITH "Midi Through" (the real kernel dummy is client 14 -> index 0,
-        // exactly the portIndex MtcReceiver opens; starts-with excludes the rtpmidid
-        // mirror ports "rtpmidid:Midi Through-..."). Then the mtcReceiver ctor runs
-        // in a verified-good state and cannot throw. On timeout exit fatally (the
-        // engine does not respawn a dead player, so failing loud beats a zombie).
+        // MIDI gate, after the OLA one. The timecode receiver is built HERE, before
+        // the player, and tried again until it is connected (1amfwm7qc42):
+        //
+        //  - ALSA can refuse its connection to Midi Through. At a cold boot the port
+        //    may not be there, or not be connectable yet; at any time
+        //    cuems-midi-connector may have wired the new port first, and the
+        //    receiver's own openPort then finds it busy and throws.
+        //  - Built inside DmxPlayer, after the OscReceiver base, that throw had to
+        //    take the OSC listener down in its first instants, where its stop order
+        //    can get lost (oscpack: Run() clears it): the process died, or hung for
+        //    ever with its OSC port open. Here there is no listener yet.
+        //  - The probe only LOOKS at the port list (sequencer up, and port 0, the
+        //    one MtcReceiver opens, is the kernel's "Midi Through"; starts-with, so
+        //    rtpmidid's mirror ports do not count). It must never connect: when a
+        //    connection goes, the connector wires at once whoever has that client
+        //    number, and ALSA gives a closed probe's number to the receiver. It
+        //    stays open until the receiver is connected, so the number is never
+        //    handed on.
+        //
+        // Bounded, because the engine does not start a dead player again: a loud
+        // end beats a player with no timecode.
         {
             int midiWaitS = 180;
             if ( const char* env = std::getenv("CUEMS_DMX_MIDI_WAIT_S") ) {
                 try { midiWaitS = std::max( 0, std::stoi(env) ); }
                 catch ( const std::exception& ) { /* keep default */ }
             }
+            // After a refusal, longer than the connector keeps a client number in
+            // mind: 1 s of grace, looked at every 1.024 s at the latest.
+            constexpr int REFUSED_PAUSE_MS = 2500;
             auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( midiWaitS );
             int attempt = 0;
-            bool midiReady = false;
-            // One probe reused across iterations (getPortCount/getPortName re-query
-            // the ALSA seq live) so we don't churn an ALSA client every 0.5 s. Built
-            // lazily because the RtMidiIn ctor itself throws while ALSA seq isn't up.
+            int refusals = 0;
+            // One probe for all the rounds (getPortCount/getPortName ask the
+            // sequencer each time). The RtMidiIn ctor itself throws while the
+            // sequencer is not up.
             std::unique_ptr<RtMidiIn> probe;
-            while ( !midiReady ) {
+            while ( !mtcReceiver ) {
+                bool portSeen = false;
                 try {
                     if ( !probe )
                         probe.reset( new RtMidiIn( MTCRECV_DEFAULT_API, "cuems-dmxplayer-midiprobe" ) );
-                    // Require port 0 (the index MtcReceiver opens) to be the real
-                    // Midi Through, and TEST-OPEN it — the exact subscription
-                    // MtcReceiver performs. At cold boot the port can EXIST but not
-                    // yet be connectable ("ALSA error making port connection"), and
-                    // openPort throws then; retry until the subscription succeeds so
-                    // MtcReceiver's openPort(0) a moment later cannot throw/unwind.
-                    if ( probe->getPortCount() > 0
-                         && probe->getPortName(0).rfind("Midi Through", 0) == 0 ) {
-                        probe->openPort( 0, "cuems-dmxplayer-midiprobe" );
-                        if ( probe->isPortOpen() ) {
-                            probe->closePort();
-                            midiReady = true;
-                        }
-                    }
+                    portSeen = probe->getPortCount() > 0
+                         && probe->getPortName(0).rfind("Midi Through", 0) == 0;
                 }
                 catch ( const std::exception& ) {   // RtMidiError : std::exception
-                    midiReady = false;
-                    probe.reset();                   // drop a half-open client; rebuild next loop
+                    probe.reset();                   // rebuild next round
                 }
-                if ( midiReady ) break;
+
+                int delayMs;
+                if ( portSeen ) {
+                    try {
+                        mtcReceiver.reset( new MtcReceiver( MTCRECV_DEFAULT_API, "DMX_Player-" + processUuid ) );
+                        break;
+                    }
+                    catch ( const std::exception& e ) {
+                        ++refusals;
+                        logger->logWarning( "MIDI connection refused (" + std::to_string(refusals)
+                            + "): " + e.what() + " Trying again in "
+                            + std::to_string(REFUSED_PAUSE_MS) + " ms" );
+                        delayMs = REFUSED_PAUSE_MS;
+                    }
+                }
+                else {
+                    ++attempt;
+                    delayMs = std::min( 500 * std::min(attempt, 10), 5000 );
+                    logger->logInfo( "Waiting for 'Midi Through' MIDI input port (attempt "
+                        + std::to_string(attempt) + ")" );
+                }
+
                 if ( std::chrono::steady_clock::now() >= deadline ) {
-                    logger->logError( "No 'Midi Through' MIDI input port after "
-                        + std::to_string(midiWaitS) + "s — exiting" );
+                    logger->logError( "No connection to the 'Midi Through' MIDI input port after "
+                        + std::to_string(midiWaitS) + "s (" + std::to_string(refusals)
+                        + " refused) — exiting" );
                     probe.reset();
                     delete logger;
                     exit( CUEMS_EXIT_NO_MIDI_PORTS_FOUND );
                 }
-                ++attempt;
-                int delayMs = std::min( 500 * std::min(attempt, 10), 5000 );
-                logger->logInfo( "Waiting for 'Midi Through' MIDI input port (attempt "
-                    + std::to_string(attempt) + ")" );
                 std::this_thread::sleep_for( std::chrono::milliseconds(delayMs) );
             }
-            // probe destroyed here, before constructing DmxPlayer.
         }
 
-        // olad is reachable — construct exactly once.
+        // olad is reachable and the timecode connected — construct exactly once.
         try {
-            myDmxPlayer = new DmxPlayer( portNumber, "", stopOnLostFlag, followMTCFlag, "DMX_Player-" + processUuid );
+            myDmxPlayer = new DmxPlayer( portNumber, "", stopOnLostFlag, followMTCFlag, *mtcReceiver );
             if (outputLatencyMs >= 0) {
                 myDmxPlayer->setOutputLatencyMs(outputLatencyMs);
             }
         }
         catch ( const std::exception& e ) {
             logger->logError( "Failed to create DmxPlayer: " + std::string(e.what()) );
+            mtcReceiver.reset();
             delete logger;
             exit( CUEMS_EXIT_INIT_FAILED );
         }
@@ -349,6 +367,7 @@ int main( int argc, char *argv[] ) {
     //////////////////////////////////////////////////////////
     // Deleting dynamic assigned elements
     delete myDmxPlayer;
+    mtcReceiver.reset();
     delete logger;
 
 }
@@ -423,6 +442,8 @@ void sigTermHandler( int signum ) {
     if ( myDmxPlayer != NULL )
         delete myDmxPlayer;
 
+    mtcReceiver.reset();
+
     if ( logger != NULL )
         delete logger;
 
@@ -447,6 +468,8 @@ void sigIntHandler( int signum ) {
 
     if ( myDmxPlayer != NULL )
         delete myDmxPlayer;
+
+    mtcReceiver.reset();
 
     if ( logger != NULL )
         delete logger;

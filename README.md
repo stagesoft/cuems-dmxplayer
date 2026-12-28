@@ -1,3 +1,4 @@
+<!-- SPDX-FileContributor: Ion Reguera <ion@stagelab.coop> -->
 <!--
 ***
 SPDX-FileCopyrightText: 2020-2026 Stagelab Coop SCCL
@@ -140,8 +141,8 @@ The runtime path is built around the central `DmxPlayer` class; the legacy XML c
 * **`CommandLineParser`** (`commandlineparser.h` / `commandlineparser.cpp`) — minimal argv
   tokeniser exposing `optionExists()` and `getParam()` lookups for the CLI flags.
 * **`main`** (`main.h` / `main.cpp`) — process entry point. Parses the command line, installs
-  the `SIGTERM` / `SIGINT` / `SIGUSR1` handlers, constructs the singleton logger and the
-  `DmxPlayer`, and calls `run()`.
+  the `SIGTERM` / `SIGINT` / `SIGUSR1` handlers, constructs the singleton logger, the
+  `MtcReceiver` (trying again if its MIDI connection is refused) and the `DmxPlayer`, and calls `run()`.
 * **`CuemsConstants`** (`cuems_constants.h`) — compile-time constants: DMX/universe/channel
   bounds, port range, timer intervals, look-ahead and reconnection delays.
 * **`cuems_errors.h`** — process exit codes shared across CUEMS daemons (see
@@ -324,11 +325,11 @@ Running with no arguments prints the copyright banner and usage, then exits with
 The `DmxPlayer` class can be embedded directly. Public surface (`dmxplayer.h`):
 
 ```cpp
-DmxPlayer(int port = 8000,
-          const std::string oscRoute = "",
-          bool stopOnLostFlag = true,
-          bool followMTCFlag = false,
-          const std::string& client_name = "DMX_Player");
+DmxPlayer(int port,
+          const std::string oscRoute,
+          bool stopOnLostFlag,
+          bool followMTCFlag,
+          MtcReceiver& receiver); // connected already; must outlive the player
 
 void run();                       // Connect to OLA and block until final exit
                                   // (handles reconnection internally).
@@ -336,8 +337,10 @@ bool IsRunning() const;           // Thread-safe running flag.
 void setOutputLatencyMs(long ms); // Set output-latency compensation; clamped to [0, 500].
 ```
 
-The constructor probes the OLA daemon and calls `exit(CUEMS_EXIT_FAILED_OLA_SETUP)` if it is
-unreachable; it may also throw, which `main()` catches and maps to `CUEMS_EXIT_INIT_FAILED`.
+`main()` waits for the OLA daemon and for the timecode receiver's MIDI connection before it constructs
+the player, and exits with `CUEMS_EXIT_FAILED_OLA_SETUP` or `CUEMS_EXIT_NO_MIDI_PORTS_FOUND` when either
+does not come (180 s each: `CUEMS_DMX_OLA_WAIT_S`, `CUEMS_DMX_MIDI_WAIT_S`). The receiver must outlive the
+player. The constructor may throw (OSC port in use), which `main()` maps to `CUEMS_EXIT_INIT_FAILED`.
 `run()` owns the OLA `SelectServer` loop and returns only on a clean shutdown
 (`/quit` → `SIGTERM`).
 

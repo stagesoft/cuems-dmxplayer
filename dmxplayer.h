@@ -67,11 +67,13 @@ class DmxPlayer : public OscReceiver
     public:
         //////////////////////////////////////////
         // Constructors and destructors
-        DmxPlayer(  int port = 8000,
-                    const string oscRoute = "",
-                    const bool stopOnLostFlag = true,
-                    const bool followMTCFlag = false,
-                    const std::string &client_name = "DMX_Player"
+        // receiver: connected already, and it must outlive the player. main builds
+        // it first, because a refused MIDI connection throws (1amfwm7qc42).
+        DmxPlayer(  int port,
+                    const string oscRoute,
+                    const bool stopOnLostFlag,
+                    const bool followMTCFlag,
+                    MtcReceiver &receiver
                     );
         ~DmxPlayer( void );
         //////////////////////////////////////////
@@ -86,7 +88,7 @@ class DmxPlayer : public OscReceiver
 
     protected:
         // MTC receiver object
-        MtcReceiver mtcReceiver;                        // Our MTC receiver object
+        MtcReceiver &mtcReceiver;                       // The MTC receiver, owned by main
 
         // Playing head pointer
         static std::atomic<long int> playHead;          // Current playing head position in ms
