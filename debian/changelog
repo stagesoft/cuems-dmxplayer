@@ -1,3 +1,16 @@
+cuems-dmxplayer (0.0.0-9) bookworm; urgency=medium
+
+  * The timecode receiver is built before the player and tried again when ALSA
+    refuses its connection; the first look at the ports no longer connects.
+    The player no longer dies, or hangs, on its MIDI connection at the start
+    (4 of 1000 starts with 0.0.0-8 on test3, 0 of 1000 now). With mtcreceiver
+    b2a31e9: its checking thread starts after the port is open. PR #4
+    (1amfwm7qc42).
+  * UPGRADE NOTE: with no project running, stop cuems-node-engine, install,
+    and start it again; until then the old player goes on (1amfwm7qc42).
+
+ -- Ion Reguera <ion@stagelab.coop>  Wed, 30 Dec 2026 10:07:30 +0100
+
 cuems-dmxplayer (0.0.0-8) bookworm; urgency=medium
 
   * Release of rc_1 2c68f79 (PR #2, 1amfwm7fbqy): scene times from the
