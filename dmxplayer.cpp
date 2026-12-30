@@ -54,10 +54,10 @@ DmxPlayer::DmxPlayer(   int port,
                         const string oscRoute,
                         const bool stopOnLostFlag,
                         const bool followMTCFlag,
-                        const std::string &client_name)
+                        MtcReceiver &receiver)
                         :   // Members initialization
                         OscReceiver(port, oscRoute),
-                        mtcReceiver(MTCRECV_DEFAULT_API, client_name),
+                        mtcReceiver(receiver),
                         stopOnMTCLost(stopOnLostFlag),
                         followMTC(followMTCFlag)
 {
